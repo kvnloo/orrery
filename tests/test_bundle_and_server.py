@@ -228,3 +228,42 @@ def test_public_hygiene_no_hardcoded_paths_or_secrets():
             for token in forbidden:
                 assert token not in text, f"Forbidden hardcoded path or key {token!r} found in {path}"
     assert checked > 10
+
+
+def test_backed_sparse_h5ad_build_and_chunk_invariant_quick_pca(tmp_path: Path):
+    import anndata as ad
+    import pandas as pd
+    import scipy.sparse as sp
+
+    from orrery.ingest import _quick_pca
+
+    rng = np.random.default_rng(0)
+    n, g = 256, 40
+    for fmt in ("csr", "csc"):
+        X = sp.random(
+            n, g, density=0.35, format=fmt, random_state=0,
+            data_rvs=lambda k: rng.integers(1, 80, k),
+        ).astype(np.float32)
+        adata = ad.AnnData(
+            X=X,
+            obs=pd.DataFrame(
+                {"cell_type": pd.Categorical(rng.choice(["A", "B", "C"], n))},
+                index=[f"c{i}" for i in range(n)],
+            ),
+            var=pd.DataFrame(index=[f"G{j}" for j in range(g)]),
+        )
+        h5_path = tmp_path / f"sparse_{fmt}.h5ad"
+        adata.write_h5ad(h5_path)
+        bundle_dir = orrery.build(h5_path, tmp_path / f"sparse_{fmt}.orrery", gene_index=False)
+        meta = orrery.info(bundle_dir)
+        assert meta["n_cells"] == n
+        assert any(lay["name"] == "PCA 2D" for lay in meta["layouts"])
+        assert any(sp_m["id"] == "pca" for sp_m in meta["spaces"])
+
+    deep = rng.poisson(3.0, (128, g)).astype(np.float32)
+    deep[:, :8] *= 20
+    shallow = np.minimum(rng.poisson(0.5, (128, g)).astype(np.float32), 30.0)
+    X_mix = sp.csr_matrix(np.vstack([deep, shallow]))
+    emb_chunked = _quick_pca(X_mix, n, 2, chunk_size=128)
+    emb_single = _quick_pca(X_mix, n, 2, chunk_size=n)
+    assert np.allclose(emb_chunked, emb_single, atol=1e-5)
