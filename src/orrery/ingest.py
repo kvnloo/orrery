@@ -266,11 +266,17 @@ def _extract_obs(
     return fields, numeric, orig_names
 
 
+def _backed_sparse_types() -> tuple[type, ...]:
+    """Backed sparse dataset classes: ``anndata.abc`` (>=0.11) or ``anndata.experimental`` (0.10)."""
+    ns = getattr(ad, "abc", None) or getattr(ad, "experimental")
+    return (ns.CSRDataset, ns.CSCDataset)
+
+
 def _quick_pca(X_or_space: Any, n_obs: int, n_components: int, chunk_size: int = 32768) -> np.ndarray:
     """Compute a fast, deterministic PCA embedding using streaming/randomized SVD."""
     from scipy.sparse.linalg import svds
 
-    backed_sparse = isinstance(X_or_space, (ad.abc.CSRDataset, ad.abc.CSCDataset))
+    backed_sparse = isinstance(X_or_space, _backed_sparse_types())
     if isinstance(X_or_space, np.ndarray) or (
         hasattr(X_or_space, "shape") and not sp.issparse(X_or_space) and not backed_sparse
     ):
