@@ -13,6 +13,7 @@ from typing import Any
 
 import anndata as ad
 import numpy as np
+import pandas as pd
 import scipy.sparse as sp
 
 from . import facets, viewport, wirepack
@@ -94,6 +95,16 @@ LAYOUT_PRIORITY = [
     "spatial",
     "X_spatial",
 ]
+
+
+def _is_cat_obs_dtype(dtype: Any) -> bool:
+    return isinstance(dtype, pd.CategoricalDtype) or any(
+        fn(dtype) for fn in (pd.api.types.is_bool_dtype, pd.api.types.is_object_dtype, pd.api.types.is_string_dtype)
+    )
+
+
+def _is_missing_scalar(v: Any) -> bool:
+    return v is None or v is pd.NA or v is pd.NaT or (isinstance(v, (float, np.floating)) and math.isnan(v))
 
 
 def _slug(name: str, used: set[str]) -> str:
@@ -198,8 +209,8 @@ def _extract_obs(
     for col_name in cols:
         series = obs_df[col_name]
         dtype = series.dtype
-        is_cat = str(dtype) == "category" or dtype == np.dtype("O") or str(dtype).startswith(("string", "str", "bool"))
-        if not is_cat and np.issubdtype(dtype, np.number):
+        is_cat = _is_cat_obs_dtype(dtype)
+        if not is_cat and pd.api.types.is_numeric_dtype(dtype):
             vals = series.to_numpy(dtype=np.float32, na_value=np.nan)
             fin = vals[np.isfinite(vals)]
             if len(fin) == 0:
@@ -208,7 +219,7 @@ def _extract_obs(
             if hi <= lo:
                 continue
             # Low-cardinality integer columns (e.g. cluster IDs 0..30) are often nicer as categorical
-            if np.issubdtype(dtype, np.integer) and len(np.unique(fin)) <= 48 and any(
+            if pd.api.types.is_integer_dtype(dtype) and len(np.unique(fin)) <= 48 and any(
                 tok in col_name.lower() for tok in ("cluster", "leiden", "louvain", "batch", "lane", "group")
             ):
                 is_cat = True
@@ -221,7 +232,7 @@ def _extract_obs(
                 continue
 
         if is_cat:
-            if str(dtype) == "category":
+            if isinstance(dtype, pd.CategoricalDtype):
                 cat = series.cat
                 codes = cat.codes.to_numpy()
                 categories = [str(c) for c in cat.categories]
@@ -240,7 +251,7 @@ def _extract_obs(
                     categories = [categories[i] for i in keep_idx]
             else:
                 raw = series.astype(object).to_numpy()
-                str_vals = np.array(["Unassigned" if (v is None or (isinstance(v, float) and math.isnan(v)) or str(v) == "") else str(v) for v in raw], dtype=object)
+                str_vals = np.array(["Unassigned" if (_is_missing_scalar(v) or str(v) == "") else str(v) for v in raw], dtype=object)
                 categories_arr, codes = np.unique(str_vals, return_inverse=True)
                 categories = [str(c) for c in categories_arr.tolist()]
 
@@ -425,8 +436,10 @@ def _build_gene_store(
     for cand in GENE_SYMBOL_COLS:
         if cand in var.columns:
             symbol_col = cand
-            raw_syms = var[cand].astype(str).tolist()
-            display_names = [s if (s and s.lower() != "nan") else vn for s, vn in zip(raw_syms, var_names)]
+            display_names = [
+                vn if (_is_missing_scalar(s) or not str(s) or str(s).lower() == "nan") else str(s)
+                for s, vn in zip(var[cand].tolist(), var_names)
+            ]
             break
 
     # Detect whether values look like raw UMI counts on the first chunk
@@ -436,6 +449,7 @@ def _build_gene_store(
     else:
         sample_vals = np.asarray(first, dtype=np.float32).ravel()
         sample_vals = sample_vals[sample_vals != 0]
+    sample_vals = sample_vals[np.isfinite(sample_vals)]
     looks_raw = False
     if len(sample_vals) > 0:
         mx = float(np.nanmax(sample_vals))
@@ -450,12 +464,12 @@ def _build_gene_store(
         blk = X[lo:hi]
         if sp.issparse(blk):
             coo = blk.tocoo()
-            pos = np.isfinite(coo.data) & (coo.data != 0)
+            pos = np.isfinite(coo.data) & (coo.data > 0 if looks_raw else coo.data != 0)
             if np.any(pos):
                 nnz_per_gene += np.bincount(coo.col[pos], minlength=n_genes)
         else:
             arr = np.asarray(blk, dtype=np.float32)
-            nz = np.isfinite(arr) & (arr != 0)
+            nz = np.isfinite(arr) & (arr > 0 if looks_raw else arr != 0)
             nnz_per_gene += nz.sum(axis=0, dtype=np.int64)
 
     total_nnz = int(nnz_per_gene.sum())
@@ -479,10 +493,15 @@ def _build_gene_store(
         if sp.issparse(blk):
             csr = blk.tocsr().astype(np.float32)
             if looks_raw and csr.nnz > 0:
-                rs = np.asarray(csr.sum(axis=1)).ravel()
-                rs[rs <= 0] = 1.0
-                csr = csr.multiply((1e4 / rs)[:, None]).tocsr()
-                csr.data = np.log1p(np.maximum(csr.data, 0.0)).astype(np.float32)
+                valid = np.isfinite(csr.data) & (csr.data > 0)
+                if not np.all(valid):
+                    csr.data = np.where(valid, csr.data, np.float32(0.0))
+                    csr.eliminate_zeros()
+                if csr.nnz > 0:
+                    rs = np.asarray(csr.sum(axis=1)).ravel()
+                    rs[rs <= 0] = 1.0
+                    csr = csr.multiply((1e4 / rs)[:, None]).tocsr()
+                    csr.data = np.log1p(csr.data).astype(np.float32)
             csc = csr.tocsc()
             for g in range(n_genes):
                 a, b = int(csc.indptr[g]), int(csc.indptr[g + 1])
@@ -504,9 +523,10 @@ def _build_gene_store(
         else:
             arr = np.asarray(blk, dtype=np.float32)
             if looks_raw:
+                arr = np.where(np.isfinite(arr) & (arr > 0), arr, np.float32(0.0))
                 rs = arr.sum(axis=1, keepdims=True)
                 rs[rs <= 0] = 1.0
-                arr = np.log1p(np.maximum(arr * (1e4 / rs), 0.0)).astype(np.float32)
+                arr = np.log1p(arr * (1e4 / rs)).astype(np.float32)
             for g in range(n_genes):
                 col = arr[:, g]
                 mask = np.isfinite(col) & (col != 0)
@@ -523,8 +543,31 @@ def _build_gene_store(
     indices_mm.flush()
     data_mm.flush()
 
-    # Handle case where normalization zeroed out tiny values (shouldn't happen for positive counts)
+    # Compact CSC arrays if normalization underflowed any counted entries to zero
     actual_nnz = (cursors - indptr[:-1]).astype(np.int64)
+    if np.any(actual_nnz != nnz_per_gene):
+        new_total = int(actual_nnz.sum())
+        if new_total == 0:
+            del indices_mm, data_mm
+            shutil.rmtree(genes_dir, ignore_errors=True)
+            return None
+        new_indptr = np.zeros(n_genes + 1, dtype="<i8")
+        new_indptr[1:] = np.cumsum(actual_nnz)
+        idx_tmp = np.lib.format.open_memmap(genes_dir / "indices.tmp.npy", mode="w+", dtype="<u4", shape=(new_total,))
+        dat_tmp = np.lib.format.open_memmap(genes_dir / "data.tmp.npy", mode="w+", dtype="<f4", shape=(new_total,))
+        for g in range(n_genes):
+            k = int(actual_nnz[g])
+            if k:
+                s0, d0 = int(indptr[g]), int(new_indptr[g])
+                idx_tmp[d0 : d0 + k] = indices_mm[s0 : s0 + k]
+                dat_tmp[d0 : d0 + k] = data_mm[s0 : s0 + k]
+        idx_tmp.flush()
+        dat_tmp.flush()
+        del idx_tmp, dat_tmp, indices_mm, data_mm
+        (genes_dir / "indices.tmp.npy").replace(genes_dir / "indices.npy")
+        (genes_dir / "data.tmp.npy").replace(genes_dir / "data.npy")
+        np.save(genes_dir / "indptr.npy", new_indptr)
+        total_nnz = new_total
     pct_expr = np.round(100.0 * actual_nnz / max(1, n_obs), 2).tolist()
     mean_expr = np.round(gene_sums / max(1, n_obs), 4).tolist()
 
@@ -858,9 +901,9 @@ def inspect_source(path: str | Path) -> dict[str, Any]:
         for col in adata.obs.columns:
             s = adata.obs[col]
             dt = s.dtype
-            if str(dt) == "category" or dt == np.dtype("O") or str(dt).startswith(("string", "str", "bool")):
+            if _is_cat_obs_dtype(dt):
                 cat_obs.append({"key": col, "n_unique": int(s.nunique(dropna=True))})
-            elif np.issubdtype(dt, np.number):
+            elif pd.api.types.is_numeric_dtype(dt):
                 num_obs.append({"key": col, "dtype": str(dt)})
         return {
             "kind": "h5ad",

@@ -287,3 +287,65 @@ def test_default_field_skips_numeric_priority_names(tmp_path: Path):
     info = orrery.info(second)
     assert info["default_color_by"] == "batch"
     assert {x["key"] for x in info["numeric_obs"]} == {"donor_id", "sample"}
+
+
+def test_ingest_and_inspect_nullable_pandas_dtypes(tmp_path: Path):
+    from orrery.bundle import Bundle
+    from orrery.ingest import inspect_source
+
+    n_obs = 12
+    rng = np.random.default_rng(1)
+    obs = pd.DataFrame({
+        "cell_type": pd.Categorical(["A", "B"] * 6),
+        "cluster_id": pd.array([1, 2, pd.NA] * 4, dtype="Int64"),
+        "umi_count": pd.array([100, 200, pd.NA] * 4, dtype="Int64"),
+        "flag": pd.array([True, False, pd.NA] * 4, dtype="boolean"),
+        "donor": pd.array(["d1", "d2", pd.NA] * 4, dtype="string"),
+    }, index=[f"c{i}" for i in range(n_obs)])
+    var = pd.DataFrame({"feature_name": pd.array(["G0", pd.NA, "G2", "G3"], dtype="string")}, index=[f"ENSG{i}" for i in range(4)])
+    adata = ad.AnnData(X=rng.integers(0, 50, size=(n_obs, 4)).astype(np.float32), obs=obs, var=var, obsm={"X_umap": rng.normal(size=(n_obs, 2)).astype(np.float32)})
+    h5 = tmp_path / "nullable.h5ad"
+    adata.write_h5ad(h5)
+
+    info = inspect_source(h5)
+    assert {x["key"] for x in info["numeric_obs"]} == {"cluster_id", "umi_count"}
+    assert {"cell_type", "flag", "donor"} <= {x["key"] for x in info["categorical_obs"]}
+
+    bundle = Bundle(orrery.build(h5, tmp_path / "nullable.orrery"))
+    atlas = bundle.primary_atlas()
+    assert atlas.fields["cluster_id"]["names"] == ["1", "2", "Unassigned"]
+    assert atlas.fields["flag"]["names"] == ["False", "True", "Unassigned"]
+    assert set(atlas.fields["donor"]["names"]) == {"d1", "d2", "Unassigned"}
+    assert "umi_count" in atlas.meta["numeric"]
+    assert bundle.genes is not None and bundle.genes.display_names == ["G0", "ENSG1", "G2", "G3"]
+
+    adata.obs["score"] = pd.array([0.5, 1.5, pd.NA] * 4, dtype="Float64")
+    adata.obs["donor_str"] = pd.array(["d1", "d2", pd.NA] * 4, dtype="string")
+    mem_atlas = Bundle(orrery.build(adata, tmp_path / "nullable_mem.orrery", gene_index=False)).primary_atlas()
+    assert "score" in mem_atlas.meta["numeric"]
+    assert mem_atlas.fields["donor_str"]["names"] == ["Unassigned", "d1", "d2"]
+
+
+def test_gene_store_raw_nan_and_underflow_compaction(tmp_path: Path):
+    from orrery.bundle import Bundle
+
+    n_obs, rng = 60, np.random.default_rng(2)
+    X_base = np.zeros((n_obs, 4), dtype=np.float32)
+    X_base[:, 0], X_base[:, 1] = 40.0, 10.0
+    X_base[3, 2], X_base[4, 0], X_base[4, 1] = np.nan, np.float32(1e-20), np.float32(1e30)
+    expected_g0 = float(np.log1p(1e4 * 40.0 / 50.0))
+
+    for label, mat in [("sparse", sp.csr_matrix(X_base)), ("dense", X_base.copy())]:
+        adata = ad.AnnData(
+            X=mat,
+            obs=pd.DataFrame({"cell_type": ["A", "B"] * 30}, index=[f"c{i}" for i in range(n_obs)]),
+            var=pd.DataFrame(index=[f"G{j}" for j in range(4)]),
+            obsm={"X_umap": rng.normal(size=(n_obs, 2)).astype(np.float32)},
+        )
+        b = Bundle(orrery.build(adata, tmp_path / f"raw_{label}.orrery"))
+        assert b.genes is not None
+        rows0, _ = b.genes.column(0)
+        dense0 = b.genes.dense_column(0)
+        assert len(rows0) == b.genes.nnz[0] == n_obs - 1 and np.all(rows0[:-1] < rows0[1:])
+        assert np.isclose(dense0[0], expected_g0, rtol=1e-4) and np.isclose(dense0[3], expected_g0, rtol=1e-4)
+        assert dense0[4] == 0.0
