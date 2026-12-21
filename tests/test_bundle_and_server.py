@@ -1,6 +1,7 @@
 """End-to-end tests for .h5ad ingest, CLI, FastAPI server, analytics, and public hygiene."""
 from __future__ import annotations
 
+import contextlib
 import time
 from pathlib import Path
 
@@ -289,11 +290,9 @@ def test_default_field_skips_numeric_priority_names(tmp_path: Path):
     assert {x["key"] for x in info["numeric_obs"]} == {"donor_id", "sample"}
 
 
-def test_ingest_and_inspect_nullable_pandas_dtypes(tmp_path: Path, monkeypatch):
+def test_ingest_and_inspect_nullable_pandas_dtypes(tmp_path: Path):
     from orrery.bundle import Bundle
     from orrery.ingest import inspect_source
-
-    monkeypatch.setattr(ad.settings, "allow_write_nullable_strings", True, raising=False)
 
     n_obs = 12
     rng = np.random.default_rng(1)
@@ -307,7 +306,13 @@ def test_ingest_and_inspect_nullable_pandas_dtypes(tmp_path: Path, monkeypatch):
     var = pd.DataFrame({"feature_name": pd.array(["G0", pd.NA, "G2", "G3"], dtype="string")}, index=[f"ENSG{i}" for i in range(4)])
     adata = ad.AnnData(X=rng.integers(0, 50, size=(n_obs, 4)).astype(np.float32), obs=obs, var=var, obsm={"X_umap": rng.normal(size=(n_obs, 2)).astype(np.float32)})
     h5 = tmp_path / "nullable.h5ad"
-    adata.write_h5ad(h5)
+    ctx = (
+        ad.settings.override(allow_write_nullable_strings=True)
+        if hasattr(ad.settings, "allow_write_nullable_strings")
+        else contextlib.nullcontext()
+    )
+    with ctx:
+        adata.write_h5ad(h5)
 
     info = inspect_source(h5)
     assert {x["key"] for x in info["numeric_obs"]} == {"cluster_id", "umi_count"}
