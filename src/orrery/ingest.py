@@ -449,7 +449,8 @@ def _build_gene_store(
     else:
         sample_vals = np.asarray(first, dtype=np.float32).ravel()
         sample_vals = sample_vals[sample_vals != 0]
-    sample_vals = sample_vals[np.isfinite(sample_vals)]
+    if not np.isfinite(sample_vals).all():
+        sample_vals = sample_vals[np.isfinite(sample_vals)]
     looks_raw = False
     if len(sample_vals) > 0:
         mx = float(np.nanmax(sample_vals))
@@ -521,12 +522,17 @@ def _build_gene_store(
                     cursors[g] += k
                     gene_sums[g] += float(vals.sum(dtype=np.float64))
         else:
-            arr = np.asarray(blk, dtype=np.float32)
             if looks_raw:
-                arr = np.where(np.isfinite(arr) & (arr > 0), arr, np.float32(0.0))
+                arr = np.array(blk, dtype=np.float32, copy=True)
+                np.maximum(arr, np.float32(0.0), out=arr)
+                if not np.isfinite(arr).all():
+                    arr[~np.isfinite(arr)] = np.float32(0.0)
                 rs = arr.sum(axis=1, keepdims=True)
                 rs[rs <= 0] = 1.0
-                arr = np.log1p(arr * (1e4 / rs)).astype(np.float32)
+                arr *= np.float32(1e4) / rs
+                np.log1p(arr, out=arr)
+            else:
+                arr = np.asarray(blk, dtype=np.float32)
             for g in range(n_genes):
                 col = arr[:, g]
                 mask = np.isfinite(col) & (col != 0)

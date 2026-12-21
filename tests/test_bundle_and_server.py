@@ -306,12 +306,7 @@ def test_ingest_and_inspect_nullable_pandas_dtypes(tmp_path: Path):
     var = pd.DataFrame({"feature_name": pd.array(["G0", pd.NA, "G2", "G3"], dtype="string")}, index=[f"ENSG{i}" for i in range(4)])
     adata = ad.AnnData(X=rng.integers(0, 50, size=(n_obs, 4)).astype(np.float32), obs=obs, var=var, obsm={"X_umap": rng.normal(size=(n_obs, 2)).astype(np.float32)})
     h5 = tmp_path / "nullable.h5ad"
-    ctx = (
-        ad.settings.override(allow_write_nullable_strings=True)
-        if hasattr(ad.settings, "allow_write_nullable_strings")
-        else contextlib.nullcontext()
-    )
-    with ctx:
+    with (ad.settings.override(allow_write_nullable_strings=True) if hasattr(ad.settings, "allow_write_nullable_strings") else contextlib.nullcontext()):
         adata.write_h5ad(h5)
 
     info = inspect_source(h5)
@@ -343,13 +338,10 @@ def test_gene_store_raw_nan_and_underflow_compaction(tmp_path: Path):
     expected_g0 = float(np.log1p(1e4 * 40.0 / 50.0))
 
     for label, mat in [("sparse", sp.csr_matrix(X_base)), ("dense", X_base.copy())]:
-        adata = ad.AnnData(
-            X=mat,
-            obs=pd.DataFrame({"cell_type": ["A", "B"] * 30}, index=[f"c{i}" for i in range(n_obs)]),
-            var=pd.DataFrame(index=[f"G{j}" for j in range(4)]),
-            obsm={"X_umap": rng.normal(size=(n_obs, 2)).astype(np.float32)},
-        )
+        adata = ad.AnnData(X=mat, obs=pd.DataFrame({"cell_type": ["A", "B"] * 30}, index=[f"c{i}" for i in range(n_obs)]), var=pd.DataFrame(index=[f"G{j}" for j in range(4)]), obsm={"X_umap": rng.normal(size=(n_obs, 2)).astype(np.float32)})
         b = Bundle(orrery.build(adata, tmp_path / f"raw_{label}.orrery"))
+        if label == "dense":
+            np.testing.assert_array_equal(mat, X_base, strict=False)
         assert b.genes is not None
         rows0, _ = b.genes.column(0)
         dense0 = b.genes.dense_column(0)
