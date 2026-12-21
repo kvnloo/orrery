@@ -289,9 +289,11 @@ def test_default_field_skips_numeric_priority_names(tmp_path: Path):
     assert {x["key"] for x in info["numeric_obs"]} == {"donor_id", "sample"}
 
 
-def test_ingest_and_inspect_nullable_pandas_dtypes(tmp_path: Path):
+def test_ingest_and_inspect_nullable_pandas_dtypes(tmp_path: Path, monkeypatch):
     from orrery.bundle import Bundle
     from orrery.ingest import inspect_source
+
+    monkeypatch.setattr(ad.settings, "allow_write_nullable_strings", True, raising=False)
 
     n_obs = 12
     rng = np.random.default_rng(1)
