@@ -36,7 +36,8 @@ def build_sparse_index(a: Atlas) -> dict[str, Any]:
 
 
 @lru_cache(maxsize=64)
-def _read_sparse(root_str: str, k: str) -> tuple[np.ndarray, np.ndarray]:
+def _read_sparse(root_str: str, rev: str, k: str) -> tuple[np.ndarray, np.ndarray]:
+    del rev
     root = Path(root_str)
     return (
         np.load(root / f"position_offsets_{k}.npy", mmap_mode="r", allow_pickle=False),
@@ -76,7 +77,7 @@ def match_sparse(a: Atlas, filters: dict[str, list[int]]) -> Sparse | None:
             best, pivot = n * PER_MATCH, k
     if pivot is None:
         return None
-    offsets, indices = _read_sparse(str(a.root), pivot)
+    offsets, indices = _read_sparse(str(a.root), a.rev, pivot)
     parts = [indices[offsets[i] : offsets[i + 1]] for i in set(filters[pivot])]
     if not parts:
         positions = np.empty(0, dtype="<u4")

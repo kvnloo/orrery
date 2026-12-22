@@ -1,12 +1,14 @@
 """Streaming AnnData (.h5ad) compiler -> self-contained memory-mapped .orrery bundle."""
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import math
 import re
 import secrets
 import shutil
+import stat
 import time
 from pathlib import Path
 from typing import Any
@@ -687,10 +689,12 @@ def build_bundle(
     """Compile an AnnData (.h5ad or in-memory object) into a self-contained .orrery bundle."""
     t0 = time.monotonic()
     out_path = Path(out_dir).resolve()
-    if out_path.exists():
-        if not overwrite:
-            raise FileExistsError(f"Output bundle already exists: {out_path}")
-        shutil.rmtree(out_path)
+    try:
+        st = out_path.stat()
+    except FileNotFoundError:
+        st = None
+    if st is not None and (not overwrite or not stat.S_ISDIR(st.st_mode)):
+        raise FileExistsError(f"Output path already exists: {out_path}")
 
     tmp_path = out_path.parent / f".{out_path.name}.{secrets.token_hex(4)}.building"
     tmp_path.mkdir(parents=True, exist_ok=True)
@@ -903,7 +907,57 @@ def build_bundle(
         (tmp_path / "bundle.json").write_text(
             json.dumps(bundle_meta, indent=2, ensure_ascii=False)
         )
-        tmp_path.replace(out_path)
+
+        backup_path: Path | None = None
+        for _ in range(32):
+            backup_path = None
+            try:
+                st = out_path.stat()
+            except FileNotFoundError:
+                st = None
+            if st is not None:
+                if not overwrite or not stat.S_ISDIR(st.st_mode):
+                    raise FileExistsError(f"Output path already exists: {out_path}")
+                backup_path = out_path.parent / f".{out_path.name}.{secrets.token_hex(4)}.old"
+                try:
+                    out_path.rename(backup_path)
+                except FileNotFoundError:
+                    backup_path = None
+                except OSError as exc:
+                    if exc.errno == errno.EXDEV:
+                        # Non-atomic fallback for overlayfs lower-layer dirs where rename fails with EXDEV.
+                        try:
+                            shutil.rmtree(out_path)
+                        except FileNotFoundError:
+                            pass
+                        backup_path = None
+                    else:
+                        raise
+            try:
+                tmp_path.rename(out_path)
+                break
+            except OSError as exc:
+                if exc.errno in (errno.ENOTEMPTY, errno.EEXIST):
+                    if not overwrite:
+                        raise FileExistsError(f"Output path already exists: {out_path}") from exc
+                    if backup_path is not None:
+                        shutil.rmtree(backup_path, ignore_errors=True)
+                    continue
+                if backup_path is not None and backup_path.exists() and not out_path.exists():
+                    try:
+                        backup_path.rename(out_path)
+                    except OSError:
+                        if out_path.exists():
+                            shutil.rmtree(backup_path, ignore_errors=True)
+                        else:
+                            raise
+                elif backup_path is not None:
+                    shutil.rmtree(backup_path, ignore_errors=True)
+                raise
+        else:
+            raise FileExistsError(f"Could not atomically replace output path after 32 attempts: {out_path}")
+        if backup_path is not None:
+            shutil.rmtree(backup_path, ignore_errors=True)
         return out_path
     except Exception:
         shutil.rmtree(tmp_path, ignore_errors=True)

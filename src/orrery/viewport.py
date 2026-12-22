@@ -52,7 +52,8 @@ def _validate(path: Path, cells: int, rows: int, categories: int) -> np.memmap:
 
 
 @lru_cache(maxsize=64)
-def _load(path_str: str, cells: int, rows: int, categories: int) -> np.memmap:
+def _load(path_str: str, rev: str, cells: int, rows: int, categories: int) -> np.memmap:
+    del rev
     return _validate(Path(path_str), cells, rows, categories)
 
 
@@ -179,7 +180,7 @@ def warm(maps: list[Atlas], stop: threading.Event | None = None) -> None:
                         break
                     path = _view_file(a, key)
                     if path.is_file():
-                        _load(str(path), a.meta["cells"], a.n, len(a.fields[key]["names"]))
+                        _load(str(path), a.rev, a.meta["cells"], a.n, len(a.fields[key]["names"]))
             except Exception:
                 logging.debug("Using direct viewport reads for %s", a.id)
 
@@ -254,7 +255,7 @@ def query(a: Atlas, fields: list[str], bounds: list[float] | np.ndarray, limit: 
     b = np.ascontiguousarray(bounds, dtype="<f8")
     if b.shape != (4,) or not np.isfinite(b).all() or np.any(b[:2] > b[2:]):
         raise ValueError("Invalid bounds")
-    maps = [_load(str(p), a.meta["cells"], a.n, len(a.fields[k]["names"])) for k, p in zip(fields, paths)]
+    maps = [_load(str(p), a.rev, a.meta["cells"], a.n, len(a.fields[k]["names"])) for k, p in zip(fields, paths)]
     lengths = [len(a.fields[k]["names"]) for k in fields]
     res = np.zeros(sum(lengths), dtype=MOMENT)
     cached = getattr(a, "aligned", None)
