@@ -149,7 +149,7 @@ def cmd_serve(
     open_browser: bool,
     workers: int,
 ) -> None:
-    """Serve one or more prebuilt .orrery bundles in read-only mmap mode (<1s startup)."""
+    """Serve one or more prebuilt .orrery bundles in read-only mmap mode (fast read-only mmap startup)."""
     app = create_app(
         list(bundles),
         default_layout=layout,

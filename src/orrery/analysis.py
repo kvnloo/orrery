@@ -498,7 +498,11 @@ def subcluster(
         raise ValueError("Number of clusters must be between 2 and one less than selection size.")
 
     try:
-        from umap.umap_ import find_ab_params, fuzzy_simplicial_set, simplicial_set_embedding  # type: ignore[import-not-found]
+        from umap.umap_ import (  # type: ignore[import-not-found]
+            find_ab_params,
+            fuzzy_simplicial_set,
+            simplicial_set_embedding,
+        )
     except ImportError as exc:
         raise ValueError(
             "Fresh UMAP subclustering requires the analysis extras. Install with: pip install 'orrery-sc[analysis]'"
@@ -790,6 +794,8 @@ def markers(
         if cnt == n_total and np.all(vals == vals[0]):
             return float(vals[0]), 0.0
         mu = float(vals.sum()) / n_total
+        if not math.isfinite(mu):
+            return mu, float("nan")
         vals -= mu
         ss = float(np.dot(vals, vals)) + (n_total - cnt) * (mu * mu)
         return mu, ss / (n_total - 1)
@@ -801,15 +807,38 @@ def markers(
         r = indices[a0:a1]
         v = data[a0:a1].astype(np.float64)
         ma = in_a[r]
-        if np.any(ma):
+        ca = int(np.count_nonzero(ma))
+        if ca > 0:
             va = v[ma]
-            cnt_a[g] = len(va)
+            cnt_a[g] = ca
             mean_a_all[g], var_a_all[g] = _group_moments(va, n_a)
-        mb = in_b[r] if other_rows is not None else ~ma
-        if np.any(mb):
-            vb = v[mb]
-            cnt_b[g] = len(vb)
-            mean_b_all[g], var_b_all[g] = _group_moments(vb, n_b)
+        if other_rows is not None:
+            mb = in_b[r]
+            cb = int(np.count_nonzero(mb))
+            if cb > 0:
+                vb = v[mb]
+                cnt_b[g] = cb
+                mean_b_all[g], var_b_all[g] = _group_moments(vb, n_b)
+        else:
+            cb = (a1 - a0) - ca
+            if cb > 0:
+                cnt_b[g] = cb
+                if ca == 0:
+                    mean_b_all[g], var_b_all[g] = _group_moments(v, n_b)
+                elif cb == n_b:
+                    mean_b_all[g], var_b_all[g] = _group_moments(v[~ma], n_b)
+                else:
+                    # Zero out group-A slots in place to avoid copying the large ~ma slice
+                    # while keeping exact centered variance and zero NaN bleed from group A.
+                    v[ma] = 0.0
+                    mu_b = float(v.sum()) / n_b
+                    if not math.isfinite(mu_b):
+                        mean_b_all[g], var_b_all[g] = mu_b, float("nan")
+                    else:
+                        v -= mu_b
+                        v[ma] = 0.0
+                        ss_b = float(np.dot(v, v)) + (n_b - cb) * (mu_b * mu_b)
+                        mean_b_all[g], var_b_all[g] = mu_b, ss_b / (n_b - 1)
 
     tested = (cnt_a + cnt_b) >= 3
     idx_t = np.flatnonzero(tested)
@@ -828,7 +857,8 @@ def markers(
     t_stat = np.zeros(len(idx_t), dtype=np.float64)
     pvals = np.ones(len(idx_t), dtype=np.float64)
 
-    valid = se2 > 0.0
+    finite_both = np.isfinite(diff) & np.isfinite(se2)
+    valid = finite_both & (se2 > 0.0)
     if np.any(valid):
         t_stat[valid] = diff[valid] / np.sqrt(se2[valid])
         # Scale-invariant Welch-Satterthwaite degrees of freedom
@@ -837,10 +867,14 @@ def markers(
         df = 1.0 / (wa * wa / (n_a - 1) + wb * wb / (n_b - 1))
         pvals[valid] = 2.0 * sp_stats.t.sf(np.abs(t_stat[valid]), df)
 
-    zero_var_diff = (~valid) & (diff != 0.0)
+    zero_var_diff = finite_both & (se2 == 0.0) & (diff != 0.0)
     if np.any(zero_var_diff):
         t_stat[zero_var_diff] = np.copysign(np.inf, diff[zero_var_diff])
-        pvals[zero_var_diff] = 0.0
+        # Conservative two-sided label-permutation p-value for constant-within-group separation:
+        # 2 / C(n_a + n_b, n_a) prevents spurious p=0 calls on tiny binary groups (e.g. 3 vs 3)
+        # while underflowing to exact 0.0 for large groups.
+        log_comb = math.lgamma(n_a + n_b + 1) - math.lgamma(n_a + 1) - math.lgamma(n_b + 1)
+        pvals[zero_var_diff] = min(1.0, 2.0 * math.exp(-log_comb))
 
     fdr = _bh_fdr(pvals)
     # Approximate log2 fold change from natural-log scale means: (mean_a - mean_b) / ln(2)
@@ -868,8 +902,8 @@ def markers(
             )
         return out
 
-    up_mask = log2fc > 0
-    down_mask = log2fc < 0
+    up_mask = np.isfinite(log2fc) & (log2fc > 0)
+    down_mask = np.isfinite(log2fc) & (log2fc < 0)
     up_idx = np.flatnonzero(up_mask)
     up_order = up_idx[np.lexsort((-log2fc[up_idx], fdr[up_idx]))]
     down_idx = np.flatnonzero(down_mask)

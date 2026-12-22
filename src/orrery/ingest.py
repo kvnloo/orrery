@@ -5,6 +5,7 @@ import errno
 import hashlib
 import json
 import math
+import os
 import re
 import secrets
 import shutil
@@ -885,7 +886,7 @@ def build_bundle(
 
         bundle_meta = {
             "format": 1,
-            "orrery_version": "0.1.0",
+            "orrery_version": "0.1.1",
             "id": atlas_id,
             "name": title,
             "row_rev": row_rev,
@@ -918,6 +919,22 @@ def build_bundle(
             if st is not None:
                 if not overwrite or not stat.S_ISDIR(st.st_mode):
                     raise FileExistsError(f"Output path already exists: {out_path}")
+                try:
+                    entries = os.listdir(out_path)
+                except FileNotFoundError:
+                    st = None
+                    entries = []
+                if st is not None and entries and "bundle.json" not in entries:
+                    try:
+                        st2 = out_path.stat()
+                    except FileNotFoundError:
+                        continue
+                    if (st2.st_dev, st2.st_ino) != (st.st_dev, st.st_ino):
+                        continue
+                    raise FileExistsError(
+                        f"Refusing to overwrite non-Orrery directory (missing bundle.json): {out_path}"
+                    )
+            if st is not None:
                 backup_path = out_path.parent / f".{out_path.name}.{secrets.token_hex(4)}.old"
                 try:
                     out_path.rename(backup_path)

@@ -57,7 +57,7 @@ orrery launch pbmc3k.h5ad
 # 2. Pre-compile a large .h5ad into a portable, read-only .orrery bundle
 orrery build atlas.h5ad -o atlas.orrery --faiss
 
-# 3. Serve one or more prebuilt bundles (< 1 s startup, read-only mmap)
+# 3. Serve one or more prebuilt bundles (fast read-only mmap startup)
 orrery serve atlas.orrery --port 8765
 
 # 4. Inspect detected cells, 2D layouts, analysis spaces, obs columns, and genes

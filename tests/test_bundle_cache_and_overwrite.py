@@ -263,3 +263,24 @@ def test_rebuilt_bundle_at_same_path_does_not_return_stale_facet_or_viewport_cac
             assert vp2["cells"] != vp1["cells"]
     finally:
         b2.close()
+
+
+def test_overwrite_refuses_non_orrery_directory(tmp_path: Path):
+    """orrery.build(..., overwrite=True) must refuse non-empty folders lacking bundle.json."""
+    rng = np.random.default_rng(13)
+    a = ad.AnnData(
+        X=sp.csr_matrix(rng.poisson(1.0, (30, 6)).astype(np.float32)),
+        obs=pd.DataFrame({"cell_type": ["A", "B"] * 15}, index=[f"c{i}" for i in range(30)]),
+        obsm={"X_umap": rng.normal(size=(30, 2)).astype(np.float32)},
+    )
+    h5 = tmp_path / "in.h5ad"
+    a.write_h5ad(h5)
+    user_dir = tmp_path / "important_folder"
+    user_dir.mkdir()
+    sentinel = user_dir / "keep.txt"
+    sentinel.write_text("do not delete")
+
+    with pytest.raises(FileExistsError, match="non-Orrery directory"):
+        orrery.build(h5, user_dir, overwrite=True, gene_index=False)
+
+    assert sentinel.read_text() == "do not delete"
