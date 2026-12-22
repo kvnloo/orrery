@@ -47,7 +47,8 @@ struct Bounds {
     double x, y, right, bottom;
     bool contains(Point s) const { return s.x >= x && s.x <= right && s.y >= y && s.y <= bottom; }
     bool covers(double a, double b, double size) const { return x <= a && a + size <= right && y <= b && b + size <= bottom; }
-    bool outside(double a, double b, double size) const { return a > right || b > bottom || a + size <= x || b + size <= y; }
+    // Strict < (not <=) on the upper cell edge because quant(1.0) clamps into the rightmost/bottommost bin.
+    bool outside(double a, double b, double size) const { return a > right || b > bottom || a + size < x || b + size < y; }
 };
 
 struct Access {
@@ -104,8 +105,8 @@ static inline U ctz64(L v) {
 #endif
 }
 
-static inline U quant(double a) { return U(std::clamp(a * 16777216., 0., 16777215.)); }
-static inline H coord(double x) { return H(std::clamp(x * 65536., 0., 65535.)); }
+static inline U quant(double a) { return U(a > 0. ? std::min(a * 16777216., 16777215.) : 0.); }
+static inline H coord(double x) { return H(x > 0. ? std::min(x * 65536., 65535.) : 0.); }
 static inline U pack_rgba(double r, double g, double b, double a, double w) {
     auto q = [&](double x) { return U(std::clamp(x / w + 0.5, 0., 255.)); };
     return q(r) | (q(g) << 8) | (q(b) << 16) | (q(a) << 24);
@@ -312,6 +313,10 @@ PyObject* py_encode(PyObject*, PyObject* args) {
     if (!PyArg_ParseTuple(args, "IKKKKKKKIIIiK",
                           &n, &keys_a, &rows_a, &xy_a, &colors_a, &ids_a, &keep_a, &weights_a,
                           &z, &tx, &ty, &leaf, &out_a)) return nullptr;
+    if (z > 14) {
+        PyErr_SetString(PyExc_ValueError, "Zoom level must be in 0..14");
+        return nullptr;
+    }
     const L* keys = as_cptr<L>(keys_a);
     const U* rows = as_cptr<U>(rows_a);
     const Point* xy = as_cptr<Point>(xy_a);
@@ -362,6 +367,10 @@ PyObject* py_encode_numeric(PyObject*, PyObject* args) {
     if (!PyArg_ParseTuple(args, "IKKKKKKKIIIiddK",
                           &n, &keys_a, &rows_a, &xy_a, &ramp_a, &values_a, &keep_a, &weights_a,
                           &z, &tx, &ty, &leaf, &low, &high, &out_a)) return nullptr;
+    if (z > 14) {
+        PyErr_SetString(PyExc_ValueError, "Zoom level must be in 0..14");
+        return nullptr;
+    }
     const L* keys = as_cptr<L>(keys_a);
     const U* rows = as_cptr<U>(rows_a);
     const Point* xy = as_cptr<Point>(xy_a);
@@ -452,31 +461,34 @@ PyObject* py_summarize(PyObject*, PyObject* args) {
     double* stats = as_ptr<double>(stats_a);
     U* nearest = as_ptr<U>(nearest_a);
     Py_BEGIN_ALLOW_THREADS
-    U maxv = 0;
-    for (U i = 0; i < n; ++i) {
-        U j = rows ? rows[i] : i;
-        U v = values[j];
-        if (v > maxv) maxv = v;
-        double* p = stats + v * 6;
-        double w = weight ? weight[j] : 1.;
-        p[0] += w;
-        p[1] += w * xy[j].x;
-        p[2] += w * xy[j].y;
-        p[3] += w * xy[j].x * xy[j].x;
-        p[4] += w * xy[j].y * xy[j].y;
-    }
-    for (U v = 0; v <= maxv; ++v) {
-        double* p = stats + v * 6;
-        if (p[0]) {
-            p[1] /= p[0]; p[2] /= p[0]; p[3] /= p[0]; p[4] /= p[0]; p[5] = 1e30;
+    if (n) {
+        U maxv = 0;
+        for (U i = 0; i < n; ++i) {
+            U j = rows ? rows[i] : i;
+            U v = values[j];
+            if (v > maxv) maxv = v;
+            double* p = stats + v * 6;
+            double w = weight ? weight[j] : 1.;
+            p[0] += w;
+            p[1] += w * xy[j].x;
+            p[2] += w * xy[j].y;
+            p[3] += w * xy[j].x * xy[j].x;
+            p[4] += w * xy[j].y * xy[j].y;
         }
-    }
-    for (U i = 0; i < n; ++i) {
-        U j = rows ? rows[i] : i;
-        U v = values[j];
-        double* p = stats + v * 6;
-        double dx = xy[j].x - p[1], dy = xy[j].y - p[2], d = dx * dx + dy * dy;
-        if (d < p[5] || (d == p[5] && j < nearest[v])) { p[5] = d; nearest[v] = j; }
+        for (U v = 0; v <= maxv; ++v) {
+            double* p = stats + v * 6;
+            if (p[0]) {
+                p[1] /= p[0]; p[2] /= p[0]; p[3] /= p[0]; p[4] /= p[0];
+                p[5] = std::numeric_limits<double>::infinity();
+            }
+        }
+        for (U i = 0; i < n; ++i) {
+            U j = rows ? rows[i] : i;
+            U v = values[j];
+            double* p = stats + v * 6;
+            double dx = xy[j].x - p[1], dy = xy[j].y - p[2], d = dx * dx + dy * dy;
+            if (d < p[5] || (d == p[5] && j < nearest[v])) { p[5] = d; nearest[v] = j; }
+        }
     }
     Py_END_ALLOW_THREADS
     Py_RETURN_NONE;
@@ -495,7 +507,7 @@ PyObject* py_rasterize(PyObject*, PyObject* args) {
     Py_BEGIN_ALLOW_THREADS
     if (!n) {
         rc = 0;
-    } else if (side + offX > edge || side + offY > edge || side > 1024 || !side) {
+    } else if (!side || side > 1024 || L(side) + L(offX) > L(edge) || L(side) + L(offY) > L(edge)) {
         rc = -1;
     } else {
         const U stride = side + 6;
@@ -820,6 +832,10 @@ PyObject* py_spatial_bins(PyObject*, PyObject* args) {
     if (!PyArg_ParseTuple(args, "IKKKKKKIIIK",
                           &n, &keys_a, &order_a, &xy_a, &codes_a, &palette_a, &include_a,
                           &z, &tx, &ty, &out_a)) return nullptr;
+    if (z > 14) {
+        PyErr_SetString(PyExc_ValueError, "Zoom level must be in 0..14");
+        return nullptr;
+    }
     const L* keys = as_cptr<L>(keys_a);
     const U* order = as_cptr<U>(order_a);
     const Point* xy = as_cptr<Point>(xy_a);
@@ -846,7 +862,7 @@ PyObject* py_spatial_bins(PyObject*, PyObject* args) {
         } while (i < n && (keys[i] >> shift) == bin);
         if (!cnt) continue;
         auto mean = [&](L a) { return U((a + (cnt >> 1)) / cnt); };
-        auto pos = [&](double a, U off) { return H(std::clamp((a / cnt * scale - off) * 65536., 0., 65535.)); };
+        auto pos = [&](double a, U off) { return coord(a / cnt * scale - off); };
         out[used++] = {
             pos(x, tx), pos(y, ty),
             mean(r) | (mean(g) << 8) | (mean(b) << 16) | (mean(alpha) << 24),
@@ -1110,6 +1126,10 @@ PyObject* py_filtered_color(PyObject*, PyObject* args) {
     if (!PyArg_ParseTuple(args, "KKKKIIIKKK",
                           &spans_a, &rows_a, &allow_a, &pal_a, &z, &tx, &ty,
                           &out_a, &order_a, &sig_a)) return nullptr;
+    if (z > 14) {
+        PyErr_SetString(PyExc_ValueError, "Zoom level must be in 0..14");
+        return nullptr;
+    }
     const Run* spans = as_cptr<Run>(spans_a);
     const Sum* rows = as_cptr<Sum>(rows_a);
     const B* allow = as_cptr<B>(allow_a);
@@ -1131,7 +1151,7 @@ PyObject* py_filtered_color(PyObject*, PyObject* args) {
         }
         if (!mass) continue;
         auto mean = [&](L v) { return U((v + (mass >> 1)) / mass); };
-        auto pos = [&](double v, U off) { return H(std::clamp((v / mass * scale - off) * 65536., 0., 65535.)); };
+        auto pos = [&](double v, U off) { return coord(v / mass * scale - off); };
         U rgba = mean(r) | (mean(g) << 8) | (mean(b) << 16) | 0xff000000u;
         U row = UINT32_MAX;
         if (mass == 1) {
@@ -1150,6 +1170,10 @@ PyObject* py_filter_density(PyObject*, PyObject* args) {
     if (!PyArg_ParseTuple(args, "KKKKIIKKK",
                           &spans_a, &terms_a, &sig_a, &keys_a, &n, &z,
                           &allowed_a, &color_a, &out_a)) return nullptr;
+    if (z > 14) {
+        PyErr_SetString(PyExc_ValueError, "Zoom level must be in 0..14");
+        return nullptr;
+    }
     const Run* spans = as_cptr<Run>(spans_a);
     const Term* terms = as_cptr<Term>(terms_a);
     const H* sig = as_cptr<H>(sig_a);
@@ -1223,7 +1247,11 @@ PyModuleDef orrery_module = {
     "_native",
     "Native C++17 spatial, rasterization, viewport, and facet kernels for Orrery.",
     -1,
-    OrreryMethods
+    OrreryMethods,
+    nullptr,
+    nullptr,
+    nullptr,
+    nullptr
 };
 
 }  // namespace

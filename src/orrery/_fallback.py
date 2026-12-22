@@ -32,9 +32,17 @@ def _uninterleave(v: np.ndarray) -> np.ndarray:
     return (x | (x >> np.uint32(8))) & np.uint32(0x0000FFFF)
 
 
+def _quant(a: np.ndarray) -> np.ndarray:
+    v = a.astype(np.float64, copy=True)
+    v *= 16777216.0
+    np.fmax(v, 0.0, out=v)
+    np.fmin(v, 16777215.0, out=v)
+    return v.astype(np.uint32)
+
+
 def build(xy: np.ndarray, keys: np.ndarray, order: np.ndarray) -> int:
-    qx = np.clip(xy[:, 0].astype(np.float64) * 16777216.0, 0.0, 16777215.0).astype(np.uint32)
-    qy = np.clip(xy[:, 1].astype(np.float64) * 16777216.0, 0.0, 16777215.0).astype(np.uint32)
+    qx = _quant(xy[:, 0])
+    qy = _quant(xy[:, 1])
     raw = _spread(qx) | (_spread(qy) << np.uint64(1))
     idx = np.argsort(raw, kind="stable").astype(np.uint32)
     keys[:] = raw[idx]
@@ -43,7 +51,11 @@ def build(xy: np.ndarray, keys: np.ndarray, order: np.ndarray) -> int:
 
 
 def _coord(val: np.ndarray) -> np.ndarray:
-    return np.clip(val * 65536.0, 0.0, 65535.0).astype(np.uint16)
+    v = np.array(val, dtype=np.float64, copy=True)
+    v *= 65536.0
+    np.fmax(v, 0.0, out=v)
+    np.fmin(v, 65535.0, out=v)
+    return v.astype(np.uint16)
 
 
 def encode(
@@ -60,6 +72,8 @@ def encode(
     leaf: bool,
     out: np.ndarray,
 ) -> int:
+    if not (0 <= z <= 14):
+        raise ValueError("Zoom level must be in 0..14")
     n = len(rows)
     if n == 0:
         return 0
@@ -130,6 +144,8 @@ def encode_numeric(
     high: float,
     out: np.ndarray,
 ) -> int:
+    if not (0 <= z <= 14):
+        raise ValueError("Zoom level must be in 0..14")
     n = len(rows)
     if n == 0:
         return 0
@@ -260,7 +276,7 @@ def summarize(
     stats[:, 4] += np.bincount(v, weights=w * y * y, minlength=m)
     pos = stats[:, 0] > 0
     stats[pos, 1:5] /= stats[pos, 0:1]
-    stats[pos, 5] = 1e30
+    stats[pos, 5] = np.inf
 
     dx = x - stats[v, 1]
     dy = y - stats[v, 2]
@@ -268,6 +284,7 @@ def summarize(
     order = np.lexsort((cand, d2, v))
     v_s = v[order]
     first = np.r_[0, np.flatnonzero(v_s[1:] != v_s[:-1]) + 1]
+    first = first[stats[v_s[first], 0] > 0]
     best_idx = order[first]
     nearest[v_s[first]] = cand[best_idx]
     stats[v_s[first], 5] = d2[best_idx]
@@ -286,7 +303,7 @@ def rasterize(
     if n == 0:
         return 0
     edge = pixels.shape[0]
-    if side + off_x > edge or side + off_y > edge or side > 1024 or side == 0:
+    if off_x < 0 or off_y < 0 or side <= 0 or side > 1024 or side + off_x > edge or side + off_y > edge:
         return -1
     stride = side + 6
     sums = np.zeros((stride * stride, 3), dtype=np.float32)
@@ -341,7 +358,7 @@ def density(
     cell: float,
 ) -> int:
     n = len(keys)
-    if n == 0 or z > 14:
+    if n == 0 or z < 0 or z > 14:
         return -1
     shift = np.uint64(32 - 2 * z)
     bins = ((keys >> shift) & np.uint64(65535)).astype(np.uint32)
@@ -379,6 +396,8 @@ def spatial_bins(
     ty: int,
     out: np.ndarray,
 ) -> int:
+    if not (0 <= z <= 14):
+        raise ValueError("Zoom level must be in 0..14")
     n = len(keys)
     if n == 0:
         return 0
