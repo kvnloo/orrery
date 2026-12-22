@@ -264,9 +264,15 @@ def summarize(
     cand = rows if rows is not None else np.arange(len(xy), dtype=np.uint32)
     if len(cand) == 0:
         return
+    if weights is not None:
+        cand = cand[weights[cand] != 0]
+        if len(cand) == 0:
+            return
+        w = weights[cand].astype(np.float64)
+    else:
+        w = np.ones(len(cand), dtype=np.float64)
     m = len(stats)
     v = values[cand].astype(np.intp)
-    w = weights[cand].astype(np.float64) if weights is not None else np.ones(len(cand), dtype=np.float64)
     x = xy[cand, 0].astype(np.float64)
     y = xy[cand, 1].astype(np.float64)
     stats[:, 0] += np.bincount(v, weights=w, minlength=m)

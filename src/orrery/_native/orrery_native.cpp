@@ -55,10 +55,12 @@ struct Access {
     const U* order;
     const Point* source;
     const Point* spatial;
+    const U* weights;
     const H* const* columns;
     const H* const* reordered;
     inline Point position(U i) const { return spatial ? spatial[i] : source[order[i]]; }
     inline U code(U f, U i) const { return reordered ? reordered[f][i] : columns[f][order[i]]; }
+    inline bool positive(U i) const { return !weights || weights[order[i]] != 0; }
 };
 
 struct Candidate {
@@ -144,7 +146,7 @@ void closest(Candidate& c, const L* keys, const Data& v,
              U field, U id, U lo, U hi, U z, L prefix, double x, double y, double w) {
     if (lo == hi || !c.reachable(x, y, w)) return;
     if (hi - lo <= 96 || z == 22) {
-        for (U i = lo; i < hi; ++i) if (v.code(field, i) == id) c.visit(v.position(i), v.order[i]);
+        for (U i = lo; i < hi; ++i) if (v.positive(i) && v.code(field, i) == id) c.visit(v.position(i), v.order[i]);
         return;
     }
     w /= 2;
@@ -188,6 +190,7 @@ struct Filter {
     const H* const* values;
     inline Point position(U i) const { return sorted ? sorted[i] : xy[order[i]]; }
     inline U code(U f, U i) const { return allow[sig[i]] ? values[f][sig[i]] : UINT32_MAX; }
+    inline bool positive(U) const { return true; }
 };
 
 struct FileGuard {
@@ -432,7 +435,7 @@ PyObject* py_select_rows(PyObject*, PyObject* args) {
     for (U i = 0; i < n; ++i) {
         U row = rows ? rows[i] : i;
         double x = xy[row].x, y = xy[row].y;
-        if (x < bounds[0] || y < bounds[1] || x > bounds[2] || y > bounds[3] || (keep && !keep[row])) continue;
+        if (!(x >= bounds[0]) || !(y >= bounds[1]) || !(x <= bounds[2]) || !(y <= bounds[3]) || (keep && !keep[row])) continue;
         if (k) {
             bool in = false;
             for (U j = 0, last = k - 1; j < k; last = j++) {
@@ -465,10 +468,12 @@ PyObject* py_summarize(PyObject*, PyObject* args) {
         U maxv = 0;
         for (U i = 0; i < n; ++i) {
             U j = rows ? rows[i] : i;
+            U wi = weight ? weight[j] : 1u;
+            if (!wi) continue;
             U v = values[j];
             if (v > maxv) maxv = v;
             double* p = stats + v * 6;
-            double w = weight ? weight[j] : 1.;
+            double w = wi;
             p[0] += w;
             p[1] += w * xy[j].x;
             p[2] += w * xy[j].y;
@@ -484,6 +489,7 @@ PyObject* py_summarize(PyObject*, PyObject* args) {
         }
         for (U i = 0; i < n; ++i) {
             U j = rows ? rows[i] : i;
+            if (weight && !weight[j]) continue;
             U v = values[j];
             double* p = stats + v * 6;
             double dx = xy[j].x - p[1], dy = xy[j].y - p[2], d = dx * dx + dy * dy;
@@ -651,8 +657,9 @@ PyObject* py_build_views(PyObject*, PyObject* args) {
                 U end = U(std::lower_bound(keys + start, keys + n, L(tile + 1) << (48 - 2 * z)) - keys);
                 for (U i = start; i < end && rc == 0; ++i) {
                     U row = order[i];
-                    Point p = xy[row];
                     U w = weights ? weights[row] : 1;
+                    if (!w) continue;
+                    Point p = xy[row];
                     for (U f = 0; f < nf; ++f) {
                         U id = columns[f][row];
                         if (id >= sizes[f]) { rc = -2; break; }
@@ -733,7 +740,7 @@ PyObject* py_view_stats(PyObject*, PyObject* args) {
     } else {
         try {
             const auto& b = *bounds;
-            Access v{order, xy, sorted_xy, columns.data(), has_sorted_cols ? sorted_columns.data() : nullptr};
+            Access v{order, xy, sorted_xy, weights, columns.data(), has_sorted_cols ? sorted_columns.data() : nullptr};
             U bins = 1u << (2 * z);
             double w = 1. / double(1u << z);
             std::vector<const Entry*> blocks(nf);
@@ -763,8 +770,9 @@ PyObject* py_view_stats(PyObject*, PyObject* args) {
                 } else {
                     auto visit = [&](U i) {
                         U row = order[i];
-                        auto p = v.position(i);
                         U mass = weights ? weights[row] : 1;
+                        if (!mass) return;
+                        auto p = v.position(i);
                         partial.push_back(i);
                         for (U f = 0; f < nf; ++f) sums[f][v.code(f, i)].add(row, p, mass);
                     };
@@ -800,7 +808,7 @@ PyObject* py_view_stats(PyObject*, PyObject* args) {
                 const auto* col = blocks[f];
                 for (U j = r.first; j < r.end; ++j) {
                     auto& c = best[f][col[j].code];
-                    if (c.d2 >= 0 && c.reachable(a.x, a.y, w)) c.visit(xy[col[j].m.row], col[j].m.row);
+                    if (col[j].m.n && c.d2 >= 0 && c.reachable(a.x, a.y, w)) c.visit(xy[col[j].m.row], col[j].m.row);
                 }
             }
             for (auto a : whole) for (U f = 0; f < nf; ++f) {
@@ -809,7 +817,7 @@ PyObject* py_view_stats(PyObject*, PyObject* args) {
                 for (U j = r.first; j < r.end; ++j) {
                     U id = col[j].code;
                     auto& c = best[f][id];
-                    if (c.d2 >= 0 && c.reachable(a.x, a.y, w))
+                    if (col[j].m.n && c.d2 >= 0 && c.reachable(a.x, a.y, w))
                         closest(c, keys, v, f, id, r.lo, r.hi, z, a.id, a.x, a.y, w);
                 }
             }
@@ -1184,36 +1192,38 @@ PyObject* py_filter_density(PyObject*, PyObject* args) {
     U used = 0;
     Py_BEGIN_ALLOW_THREADS
     const U shift = 32 - 2 * z;
-    auto emit = [&](U bin, U mass, L redblue, L green) {
+    auto emit = [&](U bin, U mass, L r, L g, L b) {
         if (!mass) return;
-        auto mean = [&](U v) { return (v + (mass >> 1)) / mass; };
-        const U rgba = mean(U(redblue)) | (mean(U(green)) << 8) | (mean(U(redblue >> 32)) << 16) | 0xff000000u;
+        auto mean = [&](L v) { return U((v + (L(mass) >> 1)) / mass); };
+        const U rgba = mean(r) | (mean(g) << 8) | (mean(b) << 16) | 0xff000000u;
         output[used++] = {H(uninterleave(bin) * 256 + 128), H(uninterleave(bin >> 1) * 256 + 128), rgba, mass, UINT32_MAX};
     };
     if (spans) {
         for (U j = 0; j < 65536; ++j) {
-            L rb = 0, g = 0; U mass = 0;
+            L r = 0, g = 0, b = 0; U mass = 0;
             for (U k = spans[j].first; k < spans[j + 1].first; ++k) {
                 const Term& t = terms[k];
                 U count = t.n * allowed[t.signature];
                 U col = color[t.signature];
                 mass += count;
-                rb += ((col & 255u) | (L((col >> 16) & 255) << 32)) * count;
-                g += L((col >> 8) & 255) * count;
+                r += L(col & 255u) * count;
+                g += L((col >> 8) & 255u) * count;
+                b += L((col >> 16) & 255u) * count;
             }
-            emit(j, mass, rb, g);
+            emit(j, mass, r, g, b);
         }
     } else {
         U i = 0;
         while (i < n) {
-            L bin = keys[i] >> shift, rb = 0, g = 0; U mass = 0;
+            L bin = keys[i] >> shift, r = 0, g = 0, b = 0; U mass = 0;
             do {
                 U code = sig[i++], count = allowed[code], col = color[code];
                 mass += count;
-                rb += ((col & 255u) | (L((col >> 16) & 255) << 32)) * count;
-                g += L((col >> 8) & 255) * count;
+                r += L(col & 255u) * count;
+                g += L((col >> 8) & 255u) * count;
+                b += L((col >> 16) & 255u) * count;
             } while (i < n && (keys[i] >> shift) == bin);
-            emit(U(bin) & 65535u, mass, rb, g);
+            emit(U(bin) & 65535u, mass, r, g, b);
         }
     }
     Py_END_ALLOW_THREADS
