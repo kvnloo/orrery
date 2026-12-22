@@ -107,6 +107,21 @@ def _is_missing_scalar(v: Any) -> bool:
     return v is None or v is pd.NA or v is pd.NaT or (isinstance(v, (float, np.floating)) and math.isnan(v))
 
 
+def _get_X(adata: Any) -> Any:
+    if getattr(adata, "isbacked", False) and getattr(adata, "file", None) is not None:
+        if not adata.file.is_open:
+            adata.file.open()
+        if "X" not in adata.file:
+            return None
+    return adata.X
+
+
+def _as_dense_f32(obj: Any) -> np.ndarray:
+    if sp.issparse(obj):
+        return obj.toarray().astype(np.float32, copy=False)
+    return np.asarray(obj, dtype=np.float32)
+
+
 def _slug(name: str, used: set[str]) -> str:
     s = re.sub(r"[^a-z0-9_]+", "_", name.strip().lower()).strip("_")
     if not s or not s[0].isalpha():
@@ -205,9 +220,19 @@ def _extract_obs(
     orig_names: dict[str, str] = {}
     used_keys: set[str] = set()
 
-    cols = list(obs_df.columns) if requested_obs is None else [c for c in requested_obs if c in obs_df.columns]
-    for col_name in cols:
-        series = obs_df[col_name]
+    if requested_obs is None:
+        col_indices = list(range(obs_df.shape[1]))
+    else:
+        col_indices = []
+        seen_idx: set[int] = set()
+        for req in requested_obs:
+            for i, c in enumerate(obs_df.columns):
+                if c == req and i not in seen_idx:
+                    col_indices.append(i)
+                    seen_idx.add(i)
+    for col_idx in col_indices:
+        col_name = str(obs_df.columns[col_idx])
+        series = obs_df.iloc[:, col_idx]
         dtype = series.dtype
         is_cat = _is_cat_obs_dtype(dtype)
         if not is_cat and pd.api.types.is_numeric_dtype(dtype):
@@ -237,8 +262,12 @@ def _extract_obs(
                 codes = cat.codes.to_numpy()
                 categories = [str(c) for c in cat.categories]
                 if (codes < 0).any():
-                    categories.append("Unassigned")
-                    codes = np.where(codes < 0, len(categories) - 1, codes)
+                    if "Unassigned" in categories:
+                        unassigned_idx = categories.index("Unassigned")
+                    else:
+                        unassigned_idx = len(categories)
+                        categories.append("Unassigned")
+                    codes = np.where(codes < 0, unassigned_idx, codes)
                 # Drop unused categories so palettes and counts stay clean
                 counts = np.bincount(codes, minlength=len(categories))
                 keep_idx = np.flatnonzero(counts > 0)
@@ -283,9 +312,27 @@ def _backed_sparse_types() -> tuple[type, ...]:
     return (ns.CSRDataset, ns.CSCDataset)
 
 
-def _quick_pca(X_or_space: Any, n_obs: int, n_components: int, chunk_size: int = 32768) -> np.ndarray:
+def _pad_cols(arr: np.ndarray, n_components: int) -> np.ndarray:
+    if arr.shape[1] >= n_components:
+        return np.ascontiguousarray(arr[:, :n_components], dtype="<f4")
+    out = np.zeros((arr.shape[0], n_components), dtype="<f4")
+    out[:, : arr.shape[1]] = arr
+    return out
+
+
+def _quick_pca(
+    X_or_space: Any,
+    n_obs: int,
+    n_components: int,
+    chunk_size: int = 32768,
+    *,
+    normalize: bool = True,
+) -> np.ndarray:
     """Compute a fast, deterministic PCA embedding using streaming/randomized SVD."""
     from scipy.sparse.linalg import svds
+
+    if n_obs <= 1:
+        return np.zeros((n_obs, n_components), dtype="<f4")
 
     backed_sparse = isinstance(X_or_space, _backed_sparse_types())
     if isinstance(X_or_space, np.ndarray) or (
@@ -294,37 +341,36 @@ def _quick_pca(X_or_space: Any, n_obs: int, n_components: int, chunk_size: int =
         # Dense array or h5py dataset (e.g. X_pca or dense X)
         arr = np.asarray(X_or_space[:], dtype=np.float32)
         arr = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
+        d = arr.shape[1]
+        k = min(n_components, d, n_obs - 1)
         mean = arr.mean(axis=0, dtype=np.float64).astype(np.float32)
         centered = arr - mean
-        d = centered.shape[1]
-        k = min(n_components, d, n_obs - 1)
         if d <= 512:
             cov = centered.T @ centered
-            eigvals, eigvecs = np.linalg.eigh(cov.astype(np.float64))
+            _, eigvecs = np.linalg.eigh(cov.astype(np.float64))
             proj = centered @ eigvecs[:, -k:][:, ::-1].astype(np.float32)
-            return np.ascontiguousarray(proj, dtype="<f4")
-        u, s, _ = svds(centered, k=k)
+            return _pad_cols(proj, n_components)
+        u, s, _ = svds(centered, k=k, random_state=42)
         order = np.argsort(-s)
-        return np.ascontiguousarray((u[:, order] * s[order]).astype("<f4"))
+        return _pad_cols((u[:, order] * s[order]).astype("<f4"), n_components)
 
-    # Sparse matrix or backed AnnData X: sample up to 100k rows to fit PCA basis, then project all rows
+    # Sparse matrix or backed AnnData X: sample up to 40k rows to fit PCA basis, then project all rows
     rng = np.random.default_rng(42)
     sample_n = min(n_obs, 40000)
     idx = np.sort(rng.choice(n_obs, size=sample_n, replace=False)) if sample_n < n_obs else np.arange(n_obs)
-    sub = X_or_space[idx]
-    if sp.issparse(sub):
-        sub = sub.tocsr().astype(np.float32)
-    else:
-        sub = sp.csr_matrix(np.asarray(sub, dtype=np.float32))
+    sub = X_or_space[idx].tocsr().astype(np.float32)
+    if sub.nnz > 0 and not np.isfinite(sub.data).all():
+        sub.data = np.nan_to_num(sub.data, nan=0.0, posinf=0.0, neginf=0.0)
     # Log1p normalize if looks like raw counts
-    looks_raw = sub.nnz > 0 and float(sub.data.max()) > 30.0
+    looks_raw = normalize and sub.nnz > 0 and float(sub.data.min()) >= 0.0 and float(sub.data.max()) > 30.0
     if looks_raw:
         row_sums = np.asarray(sub.sum(axis=1)).ravel()
-        row_sums[row_sums == 0] = 1.0
+        row_sums[row_sums <= 0] = 1.0
         sub = sub.multiply((1e4 / row_sums)[:, None]).tocsr()
         sub.data = np.log1p(np.maximum(sub.data, 0.0))
     # Select top 2000 variable genes for fast PCA
     n_vars = sub.shape[1]
+    k = min(n_components, n_vars, sample_n - 1)
     mean_g = np.asarray(sub.mean(axis=0)).ravel()
     sq = sub.copy()
     sq.data **= 2
@@ -333,30 +379,23 @@ def _quick_pca(X_or_space: Any, n_obs: int, n_components: int, chunk_size: int =
     sub_top = sub[:, top_g].toarray()
     g_mean = sub_top.mean(axis=0, dtype=np.float64)
     sub_top -= g_mean
-    k = min(n_components, sub_top.shape[1], max(2, sample_n - 1))
-    _, s, vt = np.linalg.svd(sub_top, full_matrices=False)
+    _, _, vt = np.linalg.svd(sub_top, full_matrices=False)
     basis = vt[:k].T.astype(np.float32)
 
-    out = np.empty((n_obs, k), dtype="<f4")
+    out = np.zeros((n_obs, n_components), dtype="<f4")
     for lo in range(0, n_obs, chunk_size):
         hi = min(n_obs, lo + chunk_size)
-        blk = X_or_space[lo:hi]
-        if sp.issparse(blk):
-            blk = blk.tocsr().astype(np.float32)
-            if looks_raw and blk.nnz > 0:
-                rs = np.asarray(blk.sum(axis=1)).ravel()
-                rs[rs == 0] = 1.0
-                blk = blk.multiply((1e4 / rs)[:, None]).tocsr()
-                blk.data = np.log1p(np.maximum(blk.data, 0.0))
-            dense_blk = blk[:, top_g].toarray()
-        else:
-            dense_blk = np.asarray(blk, dtype=np.float32)[:, top_g]
-            if looks_raw and dense_blk.size:
-                rs = dense_blk.sum(axis=1, keepdims=True)
-                rs[rs == 0] = 1.0
-                dense_blk = np.log1p(np.maximum(dense_blk * (1e4 / rs), 0.0))
+        blk = X_or_space[lo:hi].tocsr().astype(np.float32)
+        if blk.nnz > 0 and not np.isfinite(blk.data).all():
+            blk.data = np.nan_to_num(blk.data, nan=0.0, posinf=0.0, neginf=0.0)
+        if looks_raw and blk.nnz > 0:
+            rs = np.asarray(blk.sum(axis=1)).ravel()
+            rs[rs <= 0] = 1.0
+            blk = blk.multiply((1e4 / rs)[:, None]).tocsr()
+            blk.data = np.log1p(np.maximum(blk.data, 0.0))
+        dense_blk = blk[:, top_g].toarray()
         dense_blk -= g_mean.astype(np.float32)
-        out[lo:hi] = dense_blk @ basis
+        out[lo:hi, :k] = dense_blk @ basis
     return out
 
 
@@ -373,7 +412,7 @@ def _write_space(
     mm = np.lib.format.open_memmap(out_path, mode="w+", dtype="<f4", shape=(n_obs, dims))
     for lo in range(0, n_obs, chunk_size):
         hi = min(n_obs, lo + chunk_size)
-        blk = np.asarray(arr_source[lo:hi], dtype=np.float32)
+        blk = _as_dense_f32(arr_source[lo:hi])
         blk = np.nan_to_num(blk, nan=0.0, posinf=0.0, neginf=0.0)
         norms = np.linalg.norm(blk, axis=1, keepdims=True)
         norms[norms == 0] = 1.0
@@ -412,7 +451,7 @@ def _build_gene_store(
     chunk_size: int = 32768,
 ) -> dict[str, Any] | None:
     """Stream adata.X (or adata.raw.X) into a compact memory-mapped CSC gene store."""
-    X = adata.X
+    X = _get_X(adata)
     var = adata.var
     var_names = [str(v) for v in adata.var_names.tolist()]
     source_slot = "X"
@@ -716,34 +755,53 @@ def build_bundle(
                 **info,
             }
 
-        # 4. If no 2D layout exists in obsm, compute a fast PCA-2D fallback
+        # 4. Lazily compute PCA-2D fallback and/or auto PCA-32 space without holding X alive into _build_gene_store
+        need_fallback_xy = not found_layouts and not found_spaces
+        need_auto_pca = not space_specs and n_obs >= 16
         fallback_xy: np.ndarray | None = None
         fallback_note: str | None = None
-        if not found_layouts:
-            if found_spaces:
-                first_space = found_spaces[0][0]
-                fallback_xy = _quick_pca(adata.obsm[first_space], n_obs, 2)
-                fallback_note = f"Auto-computed PCA 2D from obsm['{first_space}'] (no 2D layout found in obsm)."
-            else:
-                fallback_xy = _quick_pca(adata.X, n_obs, 2)
-                fallback_note = "Auto-computed PCA 2D from expression matrix (no 2D layout found in obsm)."
+        if not found_layouts and found_spaces:
+            first_space = found_spaces[0][0]
+            fallback_xy = _quick_pca(adata.obsm[first_space], n_obs, 2, normalize=False)
+            fallback_note = f"Auto-computed PCA 2D from obsm['{first_space}'] (no 2D layout found in obsm)."
             found_layouts = [("__pca2__", "PCA 2D")]
 
-        # If no high-D space exists and X is available, build a compact PCA-32 space if reasonable
-        if not space_specs and adata.X is not None and adata.n_vars >= 4 and n_obs >= 16:
-            try:
-                pca_n = min(32, adata.n_vars - 1, n_obs - 1)
-                if pca_n >= 4:
-                    pca_arr = _quick_pca(adata.X, n_obs, pca_n)
-                    info = _write_space(pca_arr, spaces_dir / "pca.npy", n_obs, pca_arr.shape[1], build_faiss=build_faiss)
-                    space_specs["pca"] = {
-                        "id": "pca",
-                        "name": "PCA (auto)",
-                        "source_key": "X",
-                        **info,
-                    }
-            except Exception:
-                pass
+        if need_fallback_xy or need_auto_pca:
+            expr_source = _get_X(adata)
+            expr_n_vars = int(adata.n_vars)
+            expr_from_raw = False
+            if expr_source is None or expr_n_vars == 0:
+                raw_obj = getattr(adata, "raw", None)
+                raw_x = raw_obj.X if raw_obj is not None else None
+                if raw_x is not None:
+                    expr_source = raw_x
+                    expr_n_vars = int(raw_obj.n_vars)
+                    expr_from_raw = True
+                del raw_x
+
+            if need_fallback_xy:
+                if expr_source is not None and expr_n_vars > 0:
+                    fallback_xy = _quick_pca(expr_source, n_obs, 2)
+                    fallback_note = "Auto-computed PCA 2D from expression matrix (no 2D layout found in obsm)."
+                    found_layouts = [("__pca2__", "PCA 2D")]
+                else:
+                    raise ValueError("AnnData has no 2D layout, embedding space, or expression matrix.")
+
+            if need_auto_pca and expr_source is not None and expr_n_vars >= 4:
+                try:
+                    pca_n = min(32, expr_n_vars - 1, n_obs - 1)
+                    if pca_n >= 4:
+                        pca_arr = _quick_pca(expr_source, n_obs, pca_n)
+                        info = _write_space(pca_arr, spaces_dir / "pca.npy", n_obs, pca_arr.shape[1], build_faiss=build_faiss)
+                        space_specs["pca"] = {
+                            "id": "pca",
+                            "name": "PCA (auto)",
+                            "source_key": "raw.X" if expr_from_raw else "X",
+                            **info,
+                        }
+                except Exception:
+                    pass
+            del expr_source
 
         default_space = next(iter(space_specs), None)
 
@@ -754,7 +812,7 @@ def build_bundle(
         for idx, (raw_key, pretty_name) in enumerate(found_layouts):
             lid = _slug(raw_key[2:] if raw_key.startswith("X_") else raw_key.strip("_"), used_layout_ids)
             rev = row_rev if idx == 0 else f"{atlas_id}_{secrets.token_hex(8)}"
-            xy = fallback_xy if raw_key == "__pca2__" else np.asarray(adata.obsm[raw_key][:], dtype=np.float32)
+            xy = fallback_xy if raw_key == "__pca2__" else _as_dense_f32(adata.obsm[raw_key][:])
             # Replace any rare non-finite coordinates with column medians so ingest doesn't crash on dirty h5ads
             if not np.isfinite(xy).all():
                 xy = xy.copy()
@@ -904,8 +962,8 @@ def inspect_source(path: str | Path) -> dict[str, Any]:
         found_layouts, found_spaces = _discover_obsm(adata)
         cat_obs = []
         num_obs = []
-        for col in adata.obs.columns:
-            s = adata.obs[col]
+        for col_idx, col in enumerate(adata.obs.columns):
+            s = adata.obs.iloc[:, col_idx]
             dt = s.dtype
             if _is_cat_obs_dtype(dt):
                 cat_obs.append({"key": col, "n_unique": int(s.nunique(dropna=True))})
@@ -921,7 +979,7 @@ def inspect_source(path: str | Path) -> dict[str, Any]:
             "spaces": [{"key": k, "name": nm, "dimensions": d} for k, nm, d in found_spaces],
             "categorical_obs": cat_obs,
             "numeric_obs": num_obs,
-            "has_expression": adata.X is not None or (getattr(adata, "raw", None) is not None),
+            "has_expression": _get_X(adata) is not None or (getattr(adata, "raw", None) is not None),
         }
     finally:
         if getattr(adata, "file", None) is not None:
