@@ -438,8 +438,16 @@ class ServerState:
         if name == "genes":
             if bundle.genes is None:
                 return {"results": [], "n_genes": 0, "covered_rows": 0, "total_rows": bundle.rows, "normalization": "None"}
+            raw_q = q.get("q")
+            query = "" if raw_q is None else str(raw_q)
+            raw_limit = q.get("limit", 30)
+            if isinstance(raw_limit, bool):
+                raise ValueError("Choose a non-negative gene search limit.")
+            limit = int(raw_limit)
+            if limit < 0:
+                raise ValueError("Choose a non-negative gene search limit.")
             return {
-                "results": bundle.genes.search(q.get("q", ""), limit=int(q.get("limit", 30))),
+                "results": bundle.genes.search(query, limit=limit),
                 "n_genes": bundle.genes.n_genes,
                 "covered_rows": bundle.genes.n_obs,
                 "total_rows": bundle.rows,
@@ -664,15 +672,12 @@ def create_app(
         rows = state.get_selected(atlas, selection)
         orig = analysis.original_rows(atlas, rows)
 
-        def _safe(v: Any) -> str:
-            s = str(v)
-            return "'" + s if s.startswith(("=", "+", "-", "@", "\r", "\t")) else s
-
         def _chunks():
             out = io.StringIO()
             writer = csv.writer(out)
             fields = list(atlas.columns)
             numeric = list(atlas.meta.get("numeric", {}))
+            safe_names = {k: [analysis._csv_safe(nm) for nm in atlas.fields[k]["names"]] for k in fields}
             writer.writerow(["atlas", "source_row", "view_row", "x", "y", *fields, *numeric])
             for i, j in enumerate(rows):
                 x, y = atlas.xy[j]
@@ -683,7 +688,7 @@ def create_app(
                         int(j),
                         float(x),
                         float(y),
-                        *[_safe(atlas.fields[k]["names"][atlas.columns[k][j]]) for k in fields],
+                        *[safe_names[k][atlas.columns[k][j]] for k in fields],
                         *[float(atlas.layers[k][1][j]) for k in numeric],
                     ]
                 )
@@ -772,6 +777,8 @@ def create_app(
         codec: int = 4,
     ):
         _b, atlas = state.resolve_bundle_and_atlas(key, rev)
+        if len(filters) > 16384:
+            raise ValueError("Too many filter options")
         ctx = state.render_context(atlas, by, orjson.loads(filters) if filters else None, layer)
         data = state.compact_tile(ctx, (z, x, y), -1)
         return Response(

@@ -363,8 +363,10 @@ class Atlas:
         b = np.ascontiguousarray(bounds if bounds is not None else [0.0, 0.0, 1.0, 1.0], dtype="<f8")
         if b.shape != (4,) or not np.isfinite(b).all() or np.any(b[:2] > b[2:]):
             raise ValueError("Invalid bounds")
-        dim = max(float(b[2] - b[0]), float(b[3] - b[1]), 1.0 / 16384.0)
-        z = max(0, min(ZMAX, math.floor(-math.log2(dim))))
+        dx = float(b[2]) - float(b[0])
+        dy = float(b[3]) - float(b[1])
+        dim = max(dx, dy, 1.0 / 16384.0)
+        z = 0 if dim >= 1.0 else min(ZMAX, math.floor(-math.log2(dim)))
         sparse = keep if isinstance(keep, IndexedFilter) and hasattr(keep, "source") else None
         if sparse is not None:
             keep = None
@@ -374,7 +376,8 @@ class Atlas:
         if z < 2:
             blocks = [(sparse.source, len(sparse.source))] if sparse is not None else [(None, self.n)]
         else:
-            left, top, right, bottom = np.clip(np.floor(b * (1 << z)).astype("i8"), 0, (1 << z) - 1).tolist()
+            n_tiles = 1 << z
+            left, top, right, bottom = np.clip(np.floor(b * n_tiles), 0.0, float(n_tiles - 1)).astype("i8").tolist()
             blocks = []
             for ty in range(top, bottom + 1):
                 for tx in range(left, right + 1):

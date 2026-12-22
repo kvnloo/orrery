@@ -392,16 +392,22 @@ def transfer_labels(
     return layer, info, votes_dict
 
 
+def _csv_safe(v: Any) -> str:
+    s = str(v)
+    return "'" + s if s.startswith(("=", "+", "-", "@", "\r", "\t")) else s
+
+
 def labels_csv_stream(atlas: Atlas, rows: np.ndarray, src: np.ndarray, names: list[str], votes: dict[str, np.ndarray]):
     out = io.StringIO()
     writer = csv.writer(out)
     writer.writerow(["source_row", "view_row", "x", "y", "transferred_label", "vote_share", "mean_cosine"])
+    safe_names = [_csv_safe(nm) for nm in names]
     labels = votes["label"]
     shares = votes["vote"]
     sims = votes["similarity"]
     for i, r in enumerate(rows):
         x, y = atlas.xy[r]
-        lbl = names[int(labels[i])] if labels[i] >= 0 else "Unassigned"
+        lbl = safe_names[int(labels[i])] if labels[i] >= 0 else "Unassigned"
         writer.writerow([int(src[i]), int(r), float(x), float(y), lbl, round(float(shares[i]), 5), round(float(sims[i]), 5)])
         if i % 4096 == 4095:
             yield out.getvalue()

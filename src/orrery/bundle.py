@@ -56,8 +56,10 @@ class GeneStore:
             out[rows] = vals
         return out
 
-    def search(self, query: str = "", limit: int = 30) -> list[dict[str, Any]]:
-        q = query.strip().lower()
+    def search(self, query: str = "", limit: int | None = 30) -> list[dict[str, Any]]:
+        if limit is not None and limit <= 0:
+            return []
+        q = (query or "").strip().lower()
         hits: list[tuple[int, int, int]] = []
         if not q:
             for idx in self._top_order[:limit]:
