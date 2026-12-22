@@ -219,12 +219,20 @@ class Atlas:
         self.ordered: dict[str, np.ndarray] = {}
 
     def close(self) -> None:
-        for _, fd in getattr(self, "packs", {}).values():
+        for _idx, fd in getattr(self, "packs", {}).values():
             try:
                 os.close(fd)
             except OSError:
                 pass
-        self.packs.clear()
+        if hasattr(self, "packs"):
+            self.packs.clear()
+        # Drop the reference only so in-flight viewport queries keep a consistent Aligned object.
+        self.aligned = None
+        # Rebind instead of clearing in place so temporary Atlas chains keep their returned dict.
+        self.columns, self.layers, self.ordered = {}, {}, {}
+        for attr in ("xy", "keys", "order", "weights"):
+            if hasattr(self, attr):
+                delattr(self, attr)
 
     def __del__(self) -> None:
         self.close()

@@ -59,6 +59,13 @@ class ByteCache:
                 self._total -= self._data.popitem(last=False)[1][1]
         return value
 
+    def clear(self) -> list[Any]:
+        with self._lock:
+            vals = [v for v, _ in self._data.values()]
+            self._data.clear()
+            self._total = 0
+            return vals
+
 
 class ServerState:
     """Isolated runtime state for one Orrery server instance."""
@@ -67,6 +74,7 @@ class ServerState:
         self,
         bundles: Sequence[Bundle],
         *,
+        owned_bundles: Sequence[Bundle] | None = None,
         default_layout: str | None = None,
         default_color_by: str | None = None,
         default_space: str | None = None,
@@ -86,12 +94,16 @@ class ServerState:
             self.bundles[bid] = b
             self.order.append(bid)
 
+        self._owned_bundles: list[Bundle] = list(owned_bundles) if owned_bundles is not None else []
+        self._has_owned_bundles: bool = bool(self._owned_bundles)
+        self._workers = max(1, min(int(workers), 8))
+        self._closed = False
         self.default_layout = default_layout
         self.default_color_by = default_color_by
         self.default_space = default_space
         self.portal_root = Path(tempfile.mkdtemp(prefix="orrery-portals-"))
         self.tile_pool = concurrent.futures.ThreadPoolExecutor(
-            max_workers=max(1, min(int(workers), 8)),
+            max_workers=self._workers,
             thread_name_prefix="orrery-tile",
         )
         self.masks = ByteCache(256 << 20, 64)
@@ -103,10 +115,26 @@ class ServerState:
         self.portals = ByteCache(0, 48)
         self.portal_bundle: dict[str, str] = {}
 
+    def reopen(self) -> None:
+        if self._closed:
+            if self._has_owned_bundles:
+                raise RuntimeError("Cannot restart server after closing owned bundles; create a new app or pass caller-owned Bundle instances.")
+            self.portal_root.mkdir(parents=True, exist_ok=True)
+            self.tile_pool = concurrent.futures.ThreadPoolExecutor(
+                max_workers=self._workers,
+                thread_name_prefix="orrery-tile",
+            )
+            self._closed = False
+
     def close(self) -> None:
-        self.tile_pool.shutdown(wait=False)
-        for b in self.bundles.values():
+        self._closed = True
+        self.tile_pool.shutdown(wait=True, cancel_futures=True)
+        for portal in self.portals.clear():
+            portal.close()
+        self.portal_bundle.clear()
+        for b in self._owned_bundles:
             b.close()
+        self._owned_bundles.clear()
         shutil.rmtree(self.portal_root, ignore_errors=True)
 
     def resolve_bundle_and_atlas(
@@ -532,9 +560,18 @@ def create_app(
     default_space: str | None = None,
     workers: int = 4,
 ) -> FastAPI:
-    bundles = [b if isinstance(b, Bundle) else Bundle(b) for b in bundle_paths]
+    bundles: list[Bundle] = []
+    owned_bundles: list[Bundle] = []
+    for item in bundle_paths:
+        if isinstance(item, Bundle):
+            bundles.append(item)
+        else:
+            b = Bundle(item)
+            bundles.append(b)
+            owned_bundles.append(b)
     state = ServerState(
         bundles,
+        owned_bundles=owned_bundles,
         default_layout=default_layout,
         default_color_by=default_color_by,
         default_space=default_space,
@@ -543,6 +580,7 @@ def create_app(
 
     @contextlib.asynccontextmanager
     async def lifespan(_app: FastAPI):
+        state.reopen()
         stop = asyncio.Event()
 
         async def _maintain():
@@ -552,18 +590,23 @@ def create_app(
                 except asyncio.TimeoutError:
                     workflows.expire()
 
+        warm_stop = threading.Event()
+
         def _warm():
             all_atlases = [a for b in state.bundles.values() for a in b.layouts.values()]
-            spatial.warm(all_atlases)
+            spatial.warm(all_atlases, stop=warm_stop)
 
-        threading.Thread(target=_warm, daemon=True, name="orrery-warm").start()
+        warm_thread = threading.Thread(target=_warm, daemon=True, name="orrery-warm")
+        warm_thread.start()
         task = asyncio.create_task(_maintain())
         try:
             yield
         finally:
+            warm_stop.set()
             stop.set()
             await task
-            state.close()
+            await asyncio.to_thread(warm_thread.join, 10.0)
+            await asyncio.to_thread(state.close)
 
     app = FastAPI(title="Orrery", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.state.orrery = state

@@ -4,6 +4,7 @@ from __future__ import annotations
 import logging
 import os
 import secrets
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from pathlib import Path
@@ -88,7 +89,9 @@ class Aligned:
         self.columns: dict[str, np.ndarray] = {}
         self.xy: np.ndarray | None = None
 
-    def _gather(self, pair: tuple[str | None, np.ndarray]) -> None:
+    def _gather(self, pair: tuple[str | None, np.ndarray], stop: threading.Event | None = None) -> None:
+        if stop is not None and stop.is_set():
+            return
         key, src = pair
         a = self.map
         if key is not None:
@@ -100,8 +103,10 @@ class Aligned:
                     return
         dest = np.empty_like(src, subok=False)
         fn = K.reorder_points if key is None else K.reorder_codes
-        for lo in range(0, a.n, 1 << 21):
-            ix = slice(lo, lo + (1 << 21))
+        for lo in range(0, a.n, 1 << 18):
+            if stop is not None and stop.is_set():
+                return
+            ix = slice(lo, lo + (1 << 18))
             order = a.order[ix]
             fn(order, src, dest[ix])
         dest.flags.writeable = False
@@ -110,13 +115,13 @@ class Aligned:
         else:
             self.columns[key] = dest
 
-    def prepare(self, pool: ThreadPoolExecutor) -> None:
+    def prepare(self, pool: ThreadPoolExecutor, stop: threading.Event | None = None) -> None:
         a = self.map
         todo: list[tuple[str | None, np.ndarray]] = [(None, a.xy)] + [(k, a.columns[k]) for k in a.columns]
         # Avoid allocating more than 512 MB for optional RAM cache
         if sum(x.nbytes for _, x in todo) > 512 << 20:
             todo = [(None, a.xy), (a.default, a.columns[a.default])]
-        for _ in pool.map(self._gather, todo):
+        for _ in pool.map(lambda item: self._gather(item, stop), todo):
             pass
 
     def mask(self, filters: dict[str, list[int]]) -> np.ndarray | None:
@@ -155,16 +160,23 @@ class Aligned:
         return result[:k]
 
 
-def warm(maps: list[Atlas]) -> None:
+def warm(maps: list[Atlas], stop: threading.Event | None = None) -> None:
     """Warm aligned caches in the background after HTTP startup."""
     with ThreadPoolExecutor(max_workers=2, thread_name_prefix="orrery-warm") as pool:
         for a in maps:
+            if stop is not None and stop.is_set():
+                break
             if a.weights is not None or a.n < 32768:
                 continue
             try:
-                a.aligned = Aligned(a)
-                a.aligned.prepare(pool)
+                aligned = Aligned(a)
+                aligned.prepare(pool, stop=stop)
+                if stop is not None and stop.is_set():
+                    break
+                a.aligned = aligned
                 for key in a.fields:
+                    if stop is not None and stop.is_set():
+                        break
                     path = _view_file(a, key)
                     if path.is_file():
                         _load(str(path), a.meta["cells"], a.n, len(a.fields[key]["names"]))

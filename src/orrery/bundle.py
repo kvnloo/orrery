@@ -39,6 +39,11 @@ class GeneStore:
     def resolve(self, gene: str) -> int | None:
         return self._name_to_idx.get(gene.strip().lower())
 
+    def close(self) -> None:
+        for attr in ("indptr", "indices", "data"):
+            if hasattr(self, attr):
+                delattr(self, attr)
+
     def column(self, gene_idx: int) -> tuple[np.ndarray, np.ndarray]:
         a = int(self.indptr[gene_idx])
         b = int(self.indptr[gene_idx + 1])
@@ -100,6 +105,10 @@ class SpaceStore:
 
     def vectors(self, rows: np.ndarray) -> np.ndarray:
         return np.ascontiguousarray(self.matrix[rows], dtype=np.float32)
+
+    def close(self) -> None:
+        if hasattr(self, "matrix"):
+            delattr(self, "matrix")
 
     def faiss_index(self) -> Any:
         if self._faiss_index is None and self.faiss_path is not None and self.faiss_path.is_file():
@@ -252,6 +261,10 @@ class Bundle:
     def close(self) -> None:
         for atlas in self.layouts.values():
             atlas.close()
+        for space in self.spaces.values():
+            space.close()
+        if self.genes is not None:
+            self.genes.close()
 
     def get_atlas(self, rev: str | None = None, layout: str | None = None) -> Atlas:
         if layout and layout in self.layouts:
