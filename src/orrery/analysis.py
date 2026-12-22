@@ -745,15 +745,19 @@ def markers(
         raise ValueError("No gene expression matrix indexed in this bundle.")
     gstore = bundle.genes
     src_a = original_rows(atlas, rows)
-    n_a = len(src_a)
+    # Check before indexing so empty float arrays raise ValueError; post-dedup check below handles duplicates.
+    if len(src_a) < 2:
+        raise ValueError("Select at least 2 cells for marker gene discovery.")
+    in_a = np.zeros(gstore.n_obs, dtype=bool)
+    in_a[src_a] = True
+    n_a = int(np.count_nonzero(in_a))
     if n_a < 2:
         raise ValueError("Select at least 2 cells for marker gene discovery.")
 
-    in_a = np.zeros(gstore.n_obs, dtype=bool)
-    in_a[src_a] = True
-
     if other_rows is not None:
         src_b = original_rows(atlas, other_rows)
+        if len(src_b) < 2:
+            raise ValueError("Need at least 2 comparison cells outside the selection.")
         in_b = np.zeros(gstore.n_obs, dtype=bool)
         in_b[src_b] = True
         # Exclude overlap for clean A vs B contrast
@@ -770,16 +774,25 @@ def markers(
 
     progress(f"Scanning {gstore.n_genes:,} genes ({mode})")
     n_g = gstore.n_genes
-    sum_a = np.zeros(n_g, dtype=np.float64)
-    sq_a = np.zeros(n_g, dtype=np.float64)
+    mean_a_all = np.zeros(n_g, dtype=np.float64)
+    var_a_all = np.zeros(n_g, dtype=np.float64)
     cnt_a = np.zeros(n_g, dtype=np.int64)
-    sum_b = np.zeros(n_g, dtype=np.float64)
-    sq_b = np.zeros(n_g, dtype=np.float64)
+    mean_b_all = np.zeros(n_g, dtype=np.float64)
+    var_b_all = np.zeros(n_g, dtype=np.float64)
     cnt_b = np.zeros(n_g, dtype=np.int64)
 
     indptr = gstore.indptr
     indices = gstore.indices
     data = gstore.data
+
+    def _group_moments(vals: np.ndarray, n_total: int) -> tuple[float, float]:
+        cnt = len(vals)
+        if cnt == n_total and np.all(vals == vals[0]):
+            return float(vals[0]), 0.0
+        mu = float(vals.sum()) / n_total
+        vals -= mu
+        ss = float(np.dot(vals, vals)) + (n_total - cnt) * (mu * mu)
+        return mu, ss / (n_total - 1)
 
     for g in range(n_g):
         a0, a1 = int(indptr[g]), int(indptr[g + 1])
@@ -791,44 +804,43 @@ def markers(
         if np.any(ma):
             va = v[ma]
             cnt_a[g] = len(va)
-            sum_a[g] = float(va.sum())
-            sq_a[g] = float(np.dot(va, va))
-        if other_rows is not None:
-            mb = in_b[r]
-            if np.any(mb):
-                vb = v[mb]
-                cnt_b[g] = len(vb)
-                sum_b[g] = float(vb.sum())
-                sq_b[g] = float(np.dot(vb, vb))
-        else:
-            tot_cnt = len(v)
-            tot_sum = float(v.sum())
-            tot_sq = float(np.dot(v, v))
-            cnt_b[g] = tot_cnt - cnt_a[g]
-            sum_b[g] = tot_sum - sum_a[g]
-            sq_b[g] = tot_sq - sq_a[g]
+            mean_a_all[g], var_a_all[g] = _group_moments(va, n_a)
+        mb = in_b[r] if other_rows is not None else ~ma
+        if np.any(mb):
+            vb = v[mb]
+            cnt_b[g] = len(vb)
+            mean_b_all[g], var_b_all[g] = _group_moments(vb, n_b)
 
     tested = (cnt_a + cnt_b) >= 3
     idx_t = np.flatnonzero(tested)
     if len(idx_t) == 0:
         raise ValueError("No expressed genes found in the selected cells.")
 
-    mean_a = sum_a[idx_t] / n_a
-    mean_b = sum_b[idx_t] / n_b
-    var_a = np.maximum(0.0, (sq_a[idx_t] - n_a * mean_a**2) / max(1, n_a - 1))
-    var_b = np.maximum(0.0, (sq_b[idx_t] - n_b * mean_b**2) / max(1, n_b - 1))
+    mean_a = mean_a_all[idx_t]
+    mean_b = mean_b_all[idx_t]
+    var_a = var_a_all[idx_t]
+    var_b = var_b_all[idx_t]
 
-    se2 = var_a / n_a + var_b / n_b
-    valid = se2 > 1e-18
+    sa = var_a / n_a
+    sb = var_b / n_b
+    se2 = sa + sb
+    diff = mean_a - mean_b
     t_stat = np.zeros(len(idx_t), dtype=np.float64)
     pvals = np.ones(len(idx_t), dtype=np.float64)
+
+    valid = se2 > 0.0
     if np.any(valid):
-        t_stat[valid] = (mean_a[valid] - mean_b[valid]) / np.sqrt(se2[valid])
-        # Welch-Satterthwaite degrees of freedom
-        num = se2[valid] ** 2
-        den = (var_a[valid] / n_a) ** 2 / max(1, n_a - 1) + (var_b[valid] / n_b) ** 2 / max(1, n_b - 1)
-        df = np.clip(num / np.maximum(den, 1e-18), 1.0, 1e9)
+        t_stat[valid] = diff[valid] / np.sqrt(se2[valid])
+        # Scale-invariant Welch-Satterthwaite degrees of freedom
+        wa = sa[valid] / se2[valid]
+        wb = sb[valid] / se2[valid]
+        df = 1.0 / (wa * wa / (n_a - 1) + wb * wb / (n_b - 1))
         pvals[valid] = 2.0 * sp_stats.t.sf(np.abs(t_stat[valid]), df)
+
+    zero_var_diff = (~valid) & (diff != 0.0)
+    if np.any(zero_var_diff):
+        t_stat[zero_var_diff] = np.copysign(np.inf, diff[zero_var_diff])
+        pvals[zero_var_diff] = 0.0
 
     fdr = _bh_fdr(pvals)
     # Approximate log2 fold change from natural-log scale means: (mean_a - mean_b) / ln(2)
